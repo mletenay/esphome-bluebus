@@ -56,8 +56,11 @@ void BlueBusDevice::set_state_(bool online, bool obstacle) {
 void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
   if (valid) {
     this->missed_ = 0;
-    if (this->status_ != nullptr && status != this->last_status_)
-      this->status_->publish_state(status);
+    if (status != this->last_status_) {
+      ESP_LOGD(TAG, "Photocell @%u status %u", this->address_, status);
+      if (this->status_ != nullptr)
+        this->status_->publish_state(status);
+    }
     this->last_status_ = status;
 
     // Beam: the counter (high nibble) must keep advancing by 2..14 every frame.
@@ -197,27 +200,19 @@ void IRAM_ATTR BlueBusComponent::end_frame_() {
   this->ring_[head].reply = this->reply_;
   this->ring_[head].pulses = this->pulses_;
   this->ring_[head].valid = this->valid_;
-  this->ring_[head].trace_count = this->trace_count_;
-  for (uint8_t i = 0; i < 12; i++) {
-    this->ring_[head].p_start[i] = this->p_start_[i];
-    this->ring_[head].p_len[i] = this->p_len_[i];
-  }
+  for (uint8_t i = 0; i < 9; i++)
+    this->ring_[head].width[i] = this->width_[i];
   this->ring_head_ = next;
 }
 
 void IRAM_ATTR BlueBusComponent::push_pulse_() {
-  // record every run (glitches too) for the trace
-  if (this->trace_count_ < 12) {
-    this->p_start_[this->trace_count_] = this->run_start_;
-    this->p_len_[this->trace_count_] = this->run_;
-    this->trace_count_++;
-  }
   if (this->run_ >= MIN_PULSE && this->run_start_ >= REPLY_START) {
     const uint8_t k = (uint8_t) ((this->run_start_ - REPLY_START) / SUBS);  // 0 = slot 9
     if (k <= 8) {
       if (this->seen_ & (1u << k))
         this->glitch_ = true;  // two pulses in one slot
       this->seen_ |= (1u << k);
+      this->width_[k] = this->run_;
       if (this->run_ >= this->reply_threshold_)
         this->longs_ |= (1u << k);
       if (this->pulses_ < 255)
@@ -252,7 +247,8 @@ void IRAM_ATTR BlueBusComponent::tick_() {
       this->pulses_ = 0;
       this->run_ = 0;
       this->glitch_ = false;
-      this->trace_count_ = 0;
+      for (auto &w : this->width_)
+        w = 0;
     }
     if (!this->read_rx_()) {  // LOW = current flowing
       if (this->run_ == 0)
@@ -272,7 +268,7 @@ void IRAM_ATTR BlueBusComponent::tick_() {
       bool ok = (this->seen_ & 0xFF) == 0xFF && !this->glitch_;
       if ((this->seen_ & 0x100) && (this->longs_ & 0x100))
         ok = false;  // stop bit must be short
-      if (ok && this->check_parity_)
+      if (ok)
         ok = (((data >> 4) ^ data) & 0x08) != 0;  // key = hi ^ lo always has bit 3 set
       this->valid_ = ok;
       this->end_frame_();
@@ -341,9 +337,6 @@ void BlueBusComponent::run_timer_() {
 #endif
 
 void BlueBusComponent::setup() {
-  for (auto &s : this->last_status_)
-    s = -1;
-
   this->tx_pin_->setup();
   this->rx_pin_->setup();
   this->tx_gpio_ = this->tx_pin_->get_pin();
@@ -378,42 +371,29 @@ void BlueBusComponent::setup() {
 void BlueBusComponent::process_frame_(const BlueBusFrame &f) {
   const uint8_t addr = (f.query >> 2) & 0x0F;
   const bool poll = (f.query & 0x02) != 0;
-  const bool valid = f.valid;
-  const uint8_t status = ((f.reply >> 4) ^ f.reply) & 0x07;  // status = low 3 bits of key (hi ^ lo)
+  const uint8_t key = ((f.reply >> 4) ^ f.reply) & 0x0F;
+  const uint8_t status = key & 0x07;
 
   if (this->trace_) {
-    // every current run as start/len in ticks (140 us); bit slot k spans ticks 12k..12k+11,
-    // master query = slots 0-8, reply expected from slot 9/10 on
-    char buf[12 * 8 + 1];
+    // reply pulse length in ticks (140 us) per slot 9..17; "." = no pulse
+    char buf[9 * 3 + 1];
     size_t pos = 0;
-    for (uint8_t i = 0; i < f.trace_count && i < 12; i++)
-      pos += snprintf(buf + pos, sizeof(buf) - pos, " %u/%u", f.p_start[i], f.p_len[i]);
-    buf[pos] = 0;
-    ESP_LOGD(TAG, "%s @%u q=%02X r=%02X key=%X n=%u %s |%s", poll ? "poll " : "recog", addr, f.query, f.reply,
-             ((f.reply >> 4) ^ f.reply) & 0xF, f.pulses, f.valid ? "ok " : (f.pulses == 0 ? "none" : "BAD"), buf);
-  }
-
-  if (!poll) {
-    if (valid)
-      ESP_LOGV(TAG, "Recognition: @%u answered 0x%02X", addr, f.reply);
-    return;
-  }
-
-  // Log status changes for every address (also unconfigured ones) so you can
-  // find out which bit means "interrupted" by blocking the beam.
-  const int16_t st = valid ? status : -1;
-  if (st != this->last_status_[addr]) {
-    if (valid) {
-      ESP_LOGD(TAG, "@%u reply=0x%02X key=%X status=%u", addr, f.reply, ((f.reply >> 4) ^ f.reply) & 0xF, status);
-    } else {
-      ESP_LOGD(TAG, "@%u %s (%u pulses)", addr, f.pulses == 0 ? "no reply" : "garbled reply", f.pulses);
+    for (uint8_t i = 0; i < 9; i++) {
+      if (f.width[i] == 0) {
+        pos += snprintf(buf + pos, sizeof(buf) - pos, " .");
+      } else {
+        pos += snprintf(buf + pos, sizeof(buf) - pos, " %u", f.width[i]);
+      }
     }
-    this->last_status_[addr] = st;
+    ESP_LOGD(TAG, "%s @%u q=%02X r=%02X key=%X n=%u %s |%s", poll ? "poll " : "recog", addr, f.query, f.reply, key,
+             f.pulses, f.valid ? "ok  " : (f.pulses == 0 ? "none" : "BAD "), buf);
   }
 
+  if (!poll)
+    return;
   for (auto *d : this->devices_) {
     if (d->get_address() == addr)
-      d->handle_frame(valid, status, f.reply >> 4);
+      d->handle_frame(f.valid, status, f.reply >> 4);
   }
 }
 
@@ -470,10 +450,9 @@ void BlueBusComponent::loop() {
     }
   }
 
-  static uint32_t reported_overflows = 0;
-  if (this->ring_overflows_ != reported_overflows) {
-    reported_overflows = this->ring_overflows_;
-    ESP_LOGW(TAG, "Frame buffer overflow (%u) - loop() too slow", (unsigned) reported_overflows);
+  if (this->ring_overflows_ != this->reported_overflows_) {
+    this->reported_overflows_ = this->ring_overflows_;
+    ESP_LOGW(TAG, "Frame buffer overflow (%u) - loop() too slow", (unsigned) this->reported_overflows_);
   }
 }
 

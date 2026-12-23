@@ -12,11 +12,17 @@ components/bluebus/__init__.py   ESPHome config schema / codegen
 components/bluebus/bluebus.h     component + device classes
 components/bluebus/bluebus.cpp   ISR bus driver, decoding, sensors
 bluebus-photocells.yaml          example node (ESP32)
-bluebus-d1mini-test.yaml         bench test node (Wemos D1 mini / ESP8266)
 ```
 
-Copy `components/` next to your gate YAML and add the `external_components:`
-and `bluebus:` blocks to it.
+Add the component straight from GitHub:
+
+```yaml
+external_components:
+  - source: github://mletenay/esphome-bluebus
+    components: [bluebus]
+```
+
+or copy `components/` next to your YAML and use `source: {type: local, path: components}`.
 
 * **ESP32:** uses a `gptimer` hardware timer. It needs the esp-idf framework,
   which is ESPHome's default. The component turns on the gptimer "ISR
@@ -36,7 +42,7 @@ and `bluebus:` blocks to it.
 |--------|------------------------------------------------------------------|
 | 0–7    | master byte `aa b ccc f p` MSB first (bccc = address, f = 1 poll / 0 recognition, p = even parity) |
 | 8      | stop bit "0"                                                     |
-| 9–16   | device reply byte: one ~160 mA current pulse per bit, starting ~3 ticks into the slot. Short (~4–5 of 12 ticks) = 0, long (~8–9) = 1. Odd parity |
+| 9–16   | device reply byte: one ~160 mA current pulse per bit, starting ~3 ticks into the slot. Short (~4–5 of 12 ticks) = 0, long (~8–9) = 1 |
 | 17     | device stop bit (short pulse) |
 | 18     | idle                                                             |
 
@@ -50,28 +56,25 @@ After that it polls the found and configured addresses round‑robin.
 ## Hardware (two optocouplers, bus side isolated from the ESP32)
 
 Bus side is a separate **12 V** supply (GND12). ESP32 side is 3.3 V (GND).
+Tested on Mhouse PH100 (ECSBus) photocells.
 
 ```
-                       +12V
-                        │
-              4.7k      │
-   ┌───────/\/\/\───────┤
-   │                    │ S
-   │               ┌────┴────┐  Q1 P-MOSFET (AO3401 / IRF9Z34N / FQP27P06…)
-   ├───────── G ───┤         │
-   │               └────┬────┘
-   │                    │ D  = node "A"
-   │ C                  │
-  OK1 (PC817) out       ├─────────────┐
-   │ E                  │             │ E
-  GND12              [4.7 Ω]  shunt   Q2 PNP (PN2907A / BC327 / 2N2907)
-                        │  B ─[1k]──┐ │
-                        ├───────────┘ │ C
-  node "B" = BUS+ ──────┤             └──[2.2k]──► OK2 LED anode
-                        │                          OK2 LED cathode ─► GND12
-                     [1k 0.5W] bus discharge
-                        │
-  BUS– ────────────── GND12
+ +12V ──┬──────────────┬───────────────┬────────────┐
+        │              │ E             │            │
+        │ C          Q2 BC557B ◄─B─┬─[2.2k]─────────┤   R_be: base–emitter
+       OK1 (PC817)     │ C         │                │
+        │ E            │           └─[1k]──┐        │
+        ├── Q1 gate  [2.2k]                │     [4.7Ω]
+        │              │                   │        │   shunt 9.4 Ω
+      [4.7k]        OK2 LED anode          │     [4.7Ω]  (2 × 4.7 Ω)
+        │           OK2 LED cathode ─► GND12        │
+      GND12                                ├────────┴──── BUS+ ──► photocells
+                                           │
+                                     [2.2k]‖[2.2k]  bus discharge (1.1k)
+                                           │
+ BUS– ◄── photocells ──────────────────────┴──── Q1 drain
+                                                 Q1 FQP30N06L (N-MOSFET)
+                                                 Q1 source ─► GND12
 
  ESP32 side:
    GPIO25 (tx_pin) ──[330Ω]──► OK1 LED anode,  OK1 cathode ─► GND
@@ -79,25 +82,23 @@ Bus side is a separate **12 V** supply (GND12). ESP32 side is 3.3 V (GND).
                   └── OK2 collector,  OK2 emitter ─► GND
 ```
 
-* **TX path:** GPIO HIGH → OK1 conducts → Q1 gate pulled to 0 V → bus powered.
+* **TX path:** GPIO HIGH → OK1 conducts → Q1 gate ≈ 11 V (OK1 as emitter
+  follower, 4.7k pull-down) → Q1 connects BUS– to GND12 → bus powered.
   GPIO LOW / ESP32 reset → bus unpowered. The ESP then sees no replies, so
   every cell goes *offline → obstacle* (fail-safe).
-* **RX path:** a reply current of ~160 mA × 4.7 Ω ≈ 0.75 V turns on Q2 →
-  OK2 LED → GPIO26 pulled LOW = "1".
-  The idle current of all bus devices, plus 12 mA from the discharge resistor,
-  must stay well below 0.55 V / 4.7 Ω ≈ 115 mA. With many devices, use a
-  smaller shunt (3.3–3.9 Ω).
-* **Discharge resistor:** a P-MOSFET only pulls the bus up. The 1 k pulls it
-  down during the 0 V phases, together with the devices' own load. Check on a
-  scope that the bus drops close to 0 V within ~50–100 µs. If it doesn't,
-  lower the resistor or use a push-pull stage.
-* **Opto speed:** a PC817 with a 4.7 k gate pull-up adds roughly 50–150 µs
-  turn-off delay. That stretches the 0 V pulses a little. It's tolerable at
-  560 µs thirds, but it's the first thing to scope if the cells don't answer.
-  A faster opto (TLP2361, 6N137, H11L1), a 2.2 k pull-up or a smaller-gate
-  MOSFET helps.
-* **Protection:** add a 1 A polyfuse in BUS+ and a 15 V TVS (SMBJ15A) across
-  the bus terminals. Field wiring to a gate post picks up surges.
+  Polarity matters: OK1 **collector to +12 V, emitter to the gate**. Reversed,
+  the gate only reaches ~1 V and the bus never powers up.
+* **RX path:** the shunt voltage, divided by 1k / 2.2k, drives Q2. It turns
+  on at ≈ 93 mA. Idle current (TX + RX pair plus discharge) is ~66 mA, so
+  Q2 sits at V_BE ≈ 0.39 V. A reply pulse (~140–170 mA) turns it on hard →
+  OK2 LED → GPIO26 pulled LOW = "1". With more devices on the bus, recheck
+  that idle V_BE stays below ~0.45 V.
+* **Discharge resistor:** pulls the bus down during the 0 V phases. It must
+  be about 1k (2 × 2.2k in parallel keeps 0.25 W resistors cool). A 10k
+  here makes the bus fall too slowly and replies go missing.
+* **Protection:** for field wiring to a gate post add a 0.5 A polyfuse in
+  BUS+ and a 15 V TVS across the bus terminals (P6KE15A / SMBJ15A, band to
+  BUS+).
 
 TX and RX photocell of one pair get the **same jumper setting**. ECSBus (Mhouse)
 and BlueBus (Nice) use the same scheme, but verify bus voltage on your old
@@ -110,8 +111,9 @@ Arduino analysis used).
    the bus: there should be a 19‑slot burst every ~32 ms.
 2. Connect the photocell pair. The log should show
    `Recognition: device found at address N`.
-3. Block / unblock the beam and watch `@N reply=.. key=.. status=..`. Set
-   `clear_code` to the status shown while the beam is clear (3 on Mhouse PH100).
+3. Check `Photocell @N status S` in the log: with TX and RX both connected it
+   should be 3 (Mhouse PH100). Set `clear_code` if yours differs. Block and
+   unblock the beam and watch `INTERRUPTED` / `clear`.
 4. Use `obstacle` in the gate logic. It is ON when the beam is interrupted
    **or** the cell is offline (after `max_missed` unanswered polls). It
    recovers on its own. Nothing is latched.
@@ -122,10 +124,9 @@ Arduino analysis used).
 |----------------------|---------|---------|
 | `bit_third`          | 560us   | 1/3 of a bit; whole frame = 57 × this |
 | `reply_threshold`    | 7       | reply pulse of ≥ N ticks (140 µs) = 1. The device sends ~4–5 ticks for 0 and ~8–9 for 1 |
-| `check_parity`       | true    | reject replies whose key (hi⊕lo) lacks bit 3 |
 | `clear_code` (per device) | 3  | key status meaning the RX is synced to its TX |
 | `clear_frames` (per device) | 6 | consecutive advancing frames needed for beam clear |
-| `trace`              | false   | log every frame: pulse count `n`, pulse lengths `w`, ok/BAD/none |
+| `trace`              | false   | log every frame: key, pulse count `n`, ok/BAD/none and the reply pulse lengths in ticks (`.` = none) |
 | `rediscover_interval`| 10s     | how often to re-run recognition while a configured cell is offline |
 | `max_missed`         | 3       | per device, unanswered polls before offline |
 

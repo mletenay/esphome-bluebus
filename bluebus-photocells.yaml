@@ -25,26 +25,29 @@ wifi:
 
 bluebus:
   id: bb
-  # HIGH = bus powered (opto LED on -> P-MOSFET on)
+  # trace: true      # log every frame with reply pulse lengths (for checking the hardware)
+  # HIGH = bus powered (OK1 LED on -> Q1 switches the bus on)
   tx_pin: GPIO25
-  # Opto transistor pulls LOW while a device draws reply current
+  # OK2 pulls LOW while a photocell draws reply current (4.7k pull-up to 3.3 V on the board)
   rx_pin:
     number: GPIO26
     mode:
       input: true
-      pullup: true   # add an external 4.7k to 3.3V as well, internal is weak
+      pullup: true
   devices:
-    - address: 1                  # jumpers on the TX/RX pair
+    - address: 1                 # jumpers on the TX/RX pair
       clear_code: 3              # key status while RX is synced to its TX
       clear_frames: 6            # frames of steadily advancing counter needed for 'clear'
-      max_missed: 3               # ~3 poll cycles without answer -> offline -> obstacle
+      max_missed: 3              # unanswered polls before offline (-> obstacle)
       obstacle:
         name: "Photocell 1 obstacle"
         id: photo1_obstacle
       online:
         name: "Photocell 1 online"
       status:
-        name: "Photocell 1 raw status"
+        name: "Photocell 1 status"
+      signal:
+        name: "Photocell 1 signal"
 
 button:
   - platform: template

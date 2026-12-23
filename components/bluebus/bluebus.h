@@ -16,41 +16,38 @@ namespace esphome {
 namespace bluebus {
 
 /*
- * Frame (19 bit slots, each split in 3 thirds, ~32 ms total):
- *   slots 0..7   master query byte, MSB first:  a a b c c c f p
- *                  bccc = address 1..15, f = 1 poll / 0 recognition, p = even parity
- *   slot  8      stop bit (always "0")
- *   slot  9      bus idle (powered)
- *   slots 10..17 device reply byte, MSB first (device draws ~160 mA = "1")
- *   slot  18     bus idle, frame finished
+ * Frame: 19 bit slots of 3 thirds each (bit = 3 x bit_third = 1.68 ms, ~32 ms total),
+ * sampled 12x per bit (tick = bit_third / 4 = 140 us).
  *
- * Master bit encoding (bus pulled to 0 V at the start of every master bit):
- *   "1" = 2/3 low + 1/3 high,  "0" = 1/3 low + 2/3 high.
- * The bus is sampled 12x per bit (tick = bit_third / 4). Measured on Mhouse
- * ECSBus photocells, the device answers right after the master's stop bit:
- * slots 9..16 = 8 data bits, slot 17 = stop bit, one current pulse per bit
- * starting ~3 ticks into the slot, PWM-coded like the master: short (~4-5 ticks)
- * = "0", long (~8-9 ticks) = "1". Data byte: high nibble = rolling value,
- * low nibble = high nibble XOR key. Key bit 3 is always set; key bits 0-2 =
- * status (seen: 0 = RX alone / no TX, 3 = RX synced to its TX).
- * The high nibble is a counter: with the beam clear it advances 3..9 every
- * frame; blocked, it repeatedly stalls or creeps (steps 0, +1, -1).
- * Beam clear = status == clear_code AND the last clear_frames steps were all
- * outside {-1, 0, +1}.
- * Each pulse is measured edge to edge and assigned to a slot by its start tick.
- * Valid = a pulse in each of slots 9..16, no duplicates, key bit 3 set,
- * and if a stop pulse is present it is short.
- * Decoded status nibble = (reply ^ (reply >> 4) ^ address) & 0x0F.
+ *   slots 0..7   master query byte, MSB first: a a b c c c f p
+ *                  bccc = address 1..15, f = 1 poll / 0 recognition, p = even parity
+ *   slot  8      master stop bit ("0")
+ *   slots 9..16  device reply byte, MSB first
+ *   slot  17     device stop bit (short pulse)
+ *   slot  18     idle
+ *
+ * Master bit: bus pulled to 0 V at the start of the slot, back up after 1/3 ("0")
+ * or 2/3 ("1").
+ * Device bit: one current pulse per slot starting ~3 ticks in; short (~4-5 ticks)
+ * = "0", long (~8-9 ticks) = "1". Pulses are measured edge to edge and assigned
+ * to a slot by their start tick, so the device's slightly slow clock doesn't matter.
+ * A reply is valid when slots 9..16 each hold exactly one pulse, the stop pulse
+ * (if seen) is short, and key bit 3 is set.
+ *
+ * Reply byte (measured on Mhouse ECSBus PH100):
+ *   high nibble = rolling counter, low nibble = counter XOR key
+ *   key bit 3 always set; key bits 0..2 = status (0 = RX sees no TX, 3 = RX synced)
+ * Beam: clear -> the counter advances by 3..9 every frame; blocked -> it stalls
+ * or creeps (steps 0, +1, -1). Beam clear = status == clear_code and the last
+ * clear_frames steps were all in 2..14.
  */
 
 struct BlueBusFrame {
   uint8_t query;
   uint8_t reply;
-  uint8_t pulses;   // number of pulses seen (8 expected)
-  bool valid;       // see decoding rules above
-  uint8_t p_start[12];  // trace: start tick of each pulse (frame-absolute, 12 ticks/bit, slot n = 12n..12n+11)
-  uint8_t p_len[12];    // trace: length of each pulse in ticks
-  uint8_t trace_count;
+  uint8_t pulses;      // reply pulses seen (9 expected: 8 data + stop)
+  bool valid;          // see decoding rules above
+  uint8_t width[9];    // pulse length in ticks per reply slot 9..17 (0 = none), for the trace log
 };
 
 class BlueBusDevice {
@@ -102,7 +99,6 @@ class BlueBusComponent : public Component {
   void set_bit_third_us(uint32_t us) { this->bit_third_us_ = us; }
   void set_reply_threshold(uint8_t n) { this->reply_threshold_ = n; }
   void set_trace(bool t) { this->trace_ = t; }
-  void set_check_parity(bool c) { this->check_parity_ = c; }
   void set_rediscover_interval(uint32_t ms) { this->rediscover_interval_ = ms; }
   void register_device(BlueBusDevice *d) {
     this->devices_.push_back(d);
@@ -144,8 +140,6 @@ class BlueBusComponent : public Component {
   static constexpr uint8_t SUB_ZERO_HIGH = 4;  // "0": bus back up after 1/3
   static constexpr uint8_t SUB_ONE_HIGH = 8;   // "1": bus back up after 2/3
   static constexpr uint8_t STOP_SLOT = 8;
-  static constexpr uint8_t FIRST_REPLY_SLOT = 10;
-  static constexpr uint8_t LAST_REPLY_SLOT = 17;
   static constexpr uint8_t LAST_SLOT = 18;
   static constexpr uint8_t DISCOVERY_STEPS = 30;  // 15 addresses x 2
   static constexpr uint8_t RING_SIZE = 32;        // power of two
@@ -155,8 +149,8 @@ class BlueBusComponent : public Component {
   uint32_t bit_third_us_{560};
   uint8_t reply_threshold_{7};  // pulse >= this many ticks = "1"
   static constexpr uint8_t MIN_PULSE = 3;  // shorter runs are fragments, ignored
-  static constexpr uint8_t CAPTURE_START = 8 * 12 + 4;  // trace from end of stop bit
-  static constexpr uint8_t REPLY_START = 9 * 12 - 3;  // slot k of a pulse = (start - REPLY_START) / 12 + 9
+  static constexpr uint8_t CAPTURE_START = 8 * 12 + 4;  // start measuring after the master stop bit
+  static constexpr uint8_t REPLY_START = 9 * 12 - 3;    // reply slot of a pulse = (start - REPLY_START) / 12
   bool trace_{false};
   uint32_t rediscover_interval_{10000};
 
@@ -172,14 +166,11 @@ class BlueBusComponent : public Component {
   uint8_t reply_{0};
   uint8_t run_{0};
   uint8_t run_start_{0};
-  uint8_t p_start_[12];
-  uint8_t p_len_[12];
-  uint8_t trace_count_{0};
+  uint8_t width_[9];
   uint8_t pulses_{0};
   bool glitch_{false};
   uint16_t seen_{0};  // bit k = pulse found in slot 9+k (k = 0..8)
   uint16_t longs_{0};
-  bool check_parity_{true};
   bool valid_{false};
   uint8_t poll_addr_{0};
   uint8_t disc_step_{0};
@@ -198,9 +189,9 @@ class BlueBusComponent : public Component {
 
   // --- loop state ---
   std::vector<BlueBusDevice *> devices_;
-  int16_t last_status_[16];
   uint32_t last_frame_ms_{0};
   uint32_t last_discovery_ms_{0};
+  uint32_t reported_overflows_{0};
   bool running_{false};
 };
 

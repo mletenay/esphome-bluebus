@@ -23,13 +23,12 @@ from esphome.const import (
     ENTITY_CATEGORY_DIAGNOSTIC,
 )
 
-CODEOWNERS = ["@martin"]
+CODEOWNERS = ["@mletenay"]
 AUTO_LOAD = ["binary_sensor", "sensor"]
 
 CONF_BIT_THIRD = "bit_third"
 CONF_OBSTACLE = "obstacle"
 CONF_ONLINE = "online"
-CONF_STATUS_MASK = "status_mask"
 CONF_CLEAR_CODE = "clear_code"
 CONF_CLEAR_FRAMES = "clear_frames"
 CONF_SIGNAL = "signal"
@@ -37,8 +36,6 @@ CONF_MAX_MISSED = "max_missed"
 CONF_REDISCOVER_INTERVAL = "rediscover_interval"
 CONF_REPLY_THRESHOLD = "reply_threshold"
 CONF_TRACE = "trace"
-CONF_CHECK_PARITY = "check_parity"
-CONF_REPLY_OFFSET = "reply_offset"
 
 bluebus_ns = cg.esphome_ns.namespace("bluebus")
 BlueBusComponent = bluebus_ns.class_("BlueBusComponent", cg.Component)
@@ -60,8 +57,6 @@ DEVICE_SCHEMA = cv.Schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             icon="mdi:signal",
         ),
-        # Obsolete, accepted and ignored.
-        cv.Optional(CONF_STATUS_MASK): cv.int_range(min=0, max=255),
         # Consecutive unanswered polls before the device is declared offline
         # (offline => obstacle = ON, fail-safe).
         cv.Optional(CONF_MAX_MISSED, default=3): cv.int_range(min=1, max=100),
@@ -103,7 +98,7 @@ def _unique_addresses(devices):
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(BlueBusComponent),
-        # HIGH = bus powered (drives the opto/P-MOSFET high-side switch).
+        # HIGH = bus powered (opto LED on -> MOSFET switches the bus on).
         cv.Required(CONF_TX_PIN): pins.internal_gpio_output_pin_schema,
         # LOW = device is drawing reply current (opto transistor conducting).
         cv.Required(CONF_RX_PIN): pins.internal_gpio_input_pin_schema,
@@ -115,12 +110,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_REDISCOVER_INTERVAL, default="10s"): cv.positive_time_period_milliseconds,
         # Reply pulse of >= N ticks (140 us each) = "1"; device sends ~4-5 for "0", ~8-9 for "1".
         cv.Optional(CONF_REPLY_THRESHOLD, default=7): cv.int_range(min=3, max=11),
-        # Log every frame with pulse count and lengths (DEBUG level) for protocol analysis.
+        # Log every frame with the reply pulse lengths (DEBUG level), for checking the hardware.
         cv.Optional(CONF_TRACE, default=False): cv.boolean,
-        # Reject replies whose key (hi nibble XOR lo nibble) lacks bit 3.
-        cv.Optional(CONF_CHECK_PARITY, default=True): cv.boolean,
-        # Obsolete (pulses are now measured edge to edge); accepted and ignored.
-        cv.Optional(CONF_REPLY_OFFSET): cv.int_range(min=0, max=11),
         cv.Optional(CONF_DEVICES, default=[]): cv.All(
             cv.ensure_list(DEVICE_SCHEMA), _unique_addresses
         ),
@@ -139,7 +130,7 @@ async def to_code(config):
 
     # Keep the bit-timing ISR running while flash/cache is disabled (OTA, NVS
     # writes); otherwise the bus could be held at 0 V for several ms.
-    # IDF >= 5.5 name and the older name (unknown one is just ignored).
+    # Both option names are set: the newer and the older IDF spelling.
     if CORE.is_esp8266:
         from esphome.components.esp8266.const import use_timer1
 
@@ -159,7 +150,6 @@ async def to_code(config):
     cg.add(var.set_bit_third_us(config[CONF_BIT_THIRD].total_microseconds))
     cg.add(var.set_reply_threshold(config[CONF_REPLY_THRESHOLD]))
     cg.add(var.set_trace(config[CONF_TRACE]))
-    cg.add(var.set_check_parity(config[CONF_CHECK_PARITY]))
     cg.add(var.set_rediscover_interval(config[CONF_REDISCOVER_INTERVAL].total_milliseconds))
 
     for dconf in config[CONF_DEVICES]:
