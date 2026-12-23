@@ -129,7 +129,33 @@ Arduino analysis used).
 | `trace`              | false   | log every frame: key, pulse count `n`, ok/BAD/none and the reply pulse lengths in ticks (`.` = none) |
 | `rediscover_interval`| 10s     | how often to re-run recognition while a configured cell is offline |
 | `max_missed`         | 3       | per device, unanswered polls before offline |
+| `power_cycle_after`  | 3       | failed re-recognitions of an offline cell before the bus is switched off for 1 s to reboot the photocells; at most once per offline episode; `0` = never |
 
-`id(bb).start_discovery()` re-scans on demand. `id(bb).any_obstacle()` returns
-true if any configured cell is blocked or offline. You can use it as a
-condition before starting to close.
+### Sensors
+
+| sensor | where | meaning |
+|---|---|---|
+| `obstacle` | per device | ON when the beam is interrupted or the cell is offline (safety) |
+| `online` | per device | the cell answers polls |
+| `status` | per device | key status bits: 3 = RX synced to its TX, 0 = RX sees no TX |
+| `signal` | per device | average counter step × 10 (~50–60 clear, ~10 blocked) |
+| `link_quality` | per device | % of polls answered with a valid reply, every 60 s. Falling values mean a degrading cable, terminals or interference |
+| `bus_fault` | component | self-test failed: RX shows current while the bus is off (OK2 stuck / RX wiring) or in the idle slot (bus overloaded or shorted). The log says which |
+
+### Self-test and recovery
+
+* **Self-test, every frame:** while the master holds the bus at 0 V no current can flow, so RX must read high late in each low phase; in the idle slot the bus is powered but nobody replies, so RX must read high there too. Three faulty frames in a row turn `bus_fault` ON, ten clean ones turn it OFF.
+* **Re-recognition:** while a configured cell is offline, only its address is re-recognised, every `rediscover_interval`, interleaved with normal polling of the other cells (they keep being watched).
+* **Power cycle:** if that fails `power_cycle_after` times, the bus is switched off for 1 s and on for 1 s, then a full recognition runs. All cells read offline (obstacle) for about 2–3 s meanwhile.
+
+### Actions and conditions
+
+```yaml
+- bluebus.rescan: bb          # full recognition of addresses 1–15
+- bluebus.power_cycle: bb     # bus off 1 s, on, then full recognition
+condition:
+  bluebus.is_clear: bb        # every configured cell online and clear
+```
+
+From lambdas: `id(bb).start_discovery()`, `id(bb).power_cycle()`,
+`id(bb).any_obstacle()`, `id(bb).has_bus_fault()`.

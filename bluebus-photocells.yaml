@@ -34,6 +34,9 @@ bluebus:
     mode:
       input: true
       pullup: true
+  power_cycle_after: 3         # failed re-recognitions before rebooting the photocells (0 = never)
+  bus_fault:
+    name: "BlueBus fault"      # stuck RX line or overloaded / shorted bus
   devices:
     - address: 1                 # jumpers on the TX/RX pair
       clear_code: 3              # key status while RX is synced to its TX
@@ -48,20 +51,36 @@ bluebus:
         name: "Photocell 1 status"
       signal:
         name: "Photocell 1 signal"
+      link_quality:
+        name: "Photocell 1 link quality"   # % valid replies, every 60 s
 
 button:
   - platform: template
     name: "BlueBus re-scan"
     entity_category: config
     on_press:
-      - lambda: id(bb).start_discovery();
+      - bluebus.rescan: bb
+  - platform: template
+    name: "BlueBus power cycle"
+    entity_category: config
+    on_press:
+      - bluebus.power_cycle: bb
 
-# Example hook into the gate logic: stop/reverse when the beam is broken while closing.
+# Example hooks into the gate logic:
 # binary_sensor:
 #   - id: !extend photo1_obstacle
-#     on_press:
+#     on_press:                       # beam broken while closing -> stop and reopen
 #       - if:
 #           condition:
 #             lambda: 'return id(gate_closing);'
 #           then:
 #             - script.execute: gate_stop_and_reopen
+#
+# script:
+#   - id: gate_close
+#     then:
+#       - if:
+#           condition:
+#             bluebus.is_clear: bb      # all photocells online and clear
+#           then:
+#             - script.execute: start_closing

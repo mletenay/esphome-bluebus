@@ -7,7 +7,7 @@ using a hardware timer (gptimer on ESP32, timer1 on ESP8266).
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome import pins
+from esphome import automation, pins
 from esphome.components import binary_sensor, sensor
 from esphome.core import CORE
 from esphome.const import (
@@ -19,8 +19,11 @@ from esphome.const import (
     CONF_STATUS,
     CONF_TX_PIN,
     DEVICE_CLASS_CONNECTIVITY,
+    DEVICE_CLASS_PROBLEM,
     DEVICE_CLASS_SAFETY,
     ENTITY_CATEGORY_DIAGNOSTIC,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_PERCENT,
 )
 
 CODEOWNERS = ["@mletenay"]
@@ -36,10 +39,16 @@ CONF_MAX_MISSED = "max_missed"
 CONF_REDISCOVER_INTERVAL = "rediscover_interval"
 CONF_REPLY_THRESHOLD = "reply_threshold"
 CONF_TRACE = "trace"
+CONF_BUS_FAULT = "bus_fault"
+CONF_POWER_CYCLE_AFTER = "power_cycle_after"
+CONF_LINK_QUALITY = "link_quality"
 
 bluebus_ns = cg.esphome_ns.namespace("bluebus")
 BlueBusComponent = bluebus_ns.class_("BlueBusComponent", cg.Component)
 BlueBusDevice = bluebus_ns.class_("BlueBusDevice")
+RescanAction = bluebus_ns.class_("RescanAction", automation.Action)
+PowerCycleAction = bluebus_ns.class_("PowerCycleAction", automation.Action)
+IsClearCondition = bluebus_ns.class_("IsClearCondition", automation.Condition)
 
 DEVICE_SCHEMA = cv.Schema(
     {
@@ -56,6 +65,14 @@ DEVICE_SCHEMA = cv.Schema(
             accuracy_decimals=0,
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             icon="mdi:signal",
+        ),
+        # Share of valid replies to polls of this photocell, reported every 60 s.
+        cv.Optional(CONF_LINK_QUALITY): sensor.sensor_schema(
+            unit_of_measurement=UNIT_PERCENT,
+            accuracy_decimals=0,
+            state_class=STATE_CLASS_MEASUREMENT,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon="mdi:check-network-outline",
         ),
         # Consecutive unanswered polls before the device is declared offline
         # (offline => obstacle = ON, fail-safe).
@@ -108,6 +125,14 @@ CONFIG_SCHEMA = cv.Schema(
             cv.Range(min=cv.TimePeriod(microseconds=400), max=cv.TimePeriod(microseconds=1000)),
         ),
         cv.Optional(CONF_REDISCOVER_INTERVAL, default="10s"): cv.positive_time_period_milliseconds,
+        # After this many failed re-recognitions of an offline photocell, switch the bus
+        # off for 1 s to reboot the photocells (once per offline episode; 0 = never).
+        cv.Optional(CONF_POWER_CYCLE_AFTER, default=3): cv.int_range(min=0, max=100),
+        # ON while the self-test sees a stuck RX line or an overloaded / shorted bus.
+        cv.Optional(CONF_BUS_FAULT): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_PROBLEM,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
         # Reply pulse of >= N ticks (140 us each) = "1"; device sends ~4-5 for "0", ~8-9 for "1".
         cv.Optional(CONF_REPLY_THRESHOLD, default=7): cv.int_range(min=3, max=11),
         # Log every frame with the reply pulse lengths (DEBUG level), for checking the hardware.
@@ -151,6 +176,10 @@ async def to_code(config):
     cg.add(var.set_reply_threshold(config[CONF_REPLY_THRESHOLD]))
     cg.add(var.set_trace(config[CONF_TRACE]))
     cg.add(var.set_rediscover_interval(config[CONF_REDISCOVER_INTERVAL].total_milliseconds))
+    cg.add(var.set_power_cycle_after(config[CONF_POWER_CYCLE_AFTER]))
+    if CONF_BUS_FAULT in config:
+        s = await binary_sensor.new_binary_sensor(config[CONF_BUS_FAULT])
+        cg.add(var.set_bus_fault_sensor(s))
 
     for dconf in config[CONF_DEVICES]:
         dev = cg.new_Pvariable(dconf[CONF_ID])
@@ -160,6 +189,9 @@ async def to_code(config):
         if CONF_SIGNAL in dconf:
             s = await sensor.new_sensor(dconf[CONF_SIGNAL])
             cg.add(dev.set_signal_sensor(s))
+        if CONF_LINK_QUALITY in dconf:
+            s = await sensor.new_sensor(dconf[CONF_LINK_QUALITY])
+            cg.add(dev.set_quality_sensor(s))
         cg.add(dev.set_max_missed(dconf[CONF_MAX_MISSED]))
         if CONF_OBSTACLE in dconf:
             s = await binary_sensor.new_binary_sensor(dconf[CONF_OBSTACLE])
@@ -171,3 +203,38 @@ async def to_code(config):
             s = await sensor.new_sensor(dconf[CONF_STATUS])
             cg.add(dev.set_status_sensor(s))
         cg.add(var.register_device(dev))
+
+
+# ---------------------------------------------------------------------------
+# Actions and conditions
+# ---------------------------------------------------------------------------
+
+BLUEBUS_ACTION_SCHEMA = automation.maybe_simple_id(
+    {cv.GenerateID(): cv.use_id(BlueBusComponent)}
+)
+
+
+def _register_action(name, action_type):
+    try:  # ESPHome >= 2026.x wants synchronous= on every action
+        return automation.register_action(
+            name, action_type, BLUEBUS_ACTION_SCHEMA, synchronous=True
+        )
+    except TypeError:
+        return automation.register_action(name, action_type, BLUEBUS_ACTION_SCHEMA)
+
+
+@_register_action("bluebus.rescan", RescanAction)
+@_register_action("bluebus.power_cycle", PowerCycleAction)
+async def bluebus_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_condition(
+    "bluebus.is_clear", IsClearCondition, BLUEBUS_ACTION_SCHEMA
+)
+async def bluebus_is_clear_to_code(config, condition_id, template_arg, args):
+    var = cg.new_Pvariable(condition_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
