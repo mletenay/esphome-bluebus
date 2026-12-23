@@ -1,0 +1,183 @@
+"""BlueBus / ECSBus photocell master for ESP32 and ESP8266 (ESPHome external component).
+
+Protocol reverse-engineered by serge-45 (hackster.io, "Connecting BlueBus
+Technology photocells to Arduino"). This is an independent re-implementation
+using a hardware timer (gptimer on ESP32, timer1 on ESP8266).
+"""
+
+import esphome.codegen as cg
+import esphome.config_validation as cv
+from esphome import pins
+from esphome.components import binary_sensor, sensor
+from esphome.core import CORE
+from esphome.const import (
+    CONF_NUMBER,
+    CONF_ADDRESS,
+    CONF_DEVICES,
+    CONF_ID,
+    CONF_RX_PIN,
+    CONF_STATUS,
+    CONF_TX_PIN,
+    DEVICE_CLASS_CONNECTIVITY,
+    DEVICE_CLASS_SAFETY,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+)
+
+CODEOWNERS = ["@martin"]
+AUTO_LOAD = ["binary_sensor", "sensor"]
+
+CONF_BIT_THIRD = "bit_third"
+CONF_OBSTACLE = "obstacle"
+CONF_ONLINE = "online"
+CONF_STATUS_MASK = "status_mask"
+CONF_CLEAR_CODE = "clear_code"
+CONF_CLEAR_FRAMES = "clear_frames"
+CONF_SIGNAL = "signal"
+CONF_MAX_MISSED = "max_missed"
+CONF_REDISCOVER_INTERVAL = "rediscover_interval"
+CONF_REPLY_THRESHOLD = "reply_threshold"
+CONF_TRACE = "trace"
+CONF_CHECK_PARITY = "check_parity"
+CONF_REPLY_OFFSET = "reply_offset"
+
+bluebus_ns = cg.esphome_ns.namespace("bluebus")
+BlueBusComponent = bluebus_ns.class_("BlueBusComponent", cg.Component)
+BlueBusDevice = bluebus_ns.class_("BlueBusDevice")
+
+DEVICE_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(BlueBusDevice),
+        # Jumper address of the TX/RX pair (set both units identically).
+        cv.Required(CONF_ADDRESS): cv.int_range(min=1, max=15),
+        # Status code (low 3 bits of hi^lo key) meaning "RX synced to its TX";
+        # any other code, or no valid reply, sets obstacle ON.
+        cv.Optional(CONF_CLEAR_CODE, default=3): cv.int_range(min=0, max=7),
+        # Beam clear needs this many consecutive frames in which the counter
+        # (high nibble) advanced by 2..14. A stall (0, +1, -1) = obstacle at once.
+        cv.Optional(CONF_CLEAR_FRAMES, default=6): cv.int_range(min=2, max=16),
+        cv.Optional(CONF_SIGNAL): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon="mdi:signal",
+        ),
+        # Obsolete, accepted and ignored.
+        cv.Optional(CONF_STATUS_MASK): cv.int_range(min=0, max=255),
+        # Consecutive unanswered polls before the device is declared offline
+        # (offline => obstacle = ON, fail-safe).
+        cv.Optional(CONF_MAX_MISSED, default=3): cv.int_range(min=1, max=100),
+        cv.Optional(CONF_OBSTACLE): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_SAFETY,
+        ),
+        cv.Optional(CONF_ONLINE): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_CONNECTIVITY,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
+        cv.Optional(CONF_STATUS): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon="mdi:numeric",
+        ),
+    }
+)
+
+
+def _no_gpio16_on_esp8266(config):
+    if CORE.is_esp8266:
+        for key in (CONF_TX_PIN, CONF_RX_PIN):
+            if config[key][CONF_NUMBER] == 16:
+                raise cv.Invalid(
+                    "GPIO16 (D0) can't be used for BlueBus on ESP8266", path=[key]
+                )
+    return config
+
+
+def _unique_addresses(devices):
+    seen = set()
+    for d in devices:
+        if d[CONF_ADDRESS] in seen:
+            raise cv.Invalid(f"Duplicate BlueBus address {d[CONF_ADDRESS]}")
+        seen.add(d[CONF_ADDRESS])
+    return devices
+
+
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(BlueBusComponent),
+        # HIGH = bus powered (drives the opto/P-MOSFET high-side switch).
+        cv.Required(CONF_TX_PIN): pins.internal_gpio_output_pin_schema,
+        # LOW = device is drawing reply current (opto transistor conducting).
+        cv.Required(CONF_RX_PIN): pins.internal_gpio_input_pin_schema,
+        # One third of a bit. 560us -> 1.68ms bit, ~32ms frame (original timing).
+        cv.Optional(CONF_BIT_THIRD, default="560us"): cv.All(
+            cv.positive_time_period_microseconds,
+            cv.Range(min=cv.TimePeriod(microseconds=400), max=cv.TimePeriod(microseconds=1000)),
+        ),
+        cv.Optional(CONF_REDISCOVER_INTERVAL, default="10s"): cv.positive_time_period_milliseconds,
+        # Reply pulse of >= N ticks (140 us each) = "1"; device sends ~4-5 for "0", ~8-9 for "1".
+        cv.Optional(CONF_REPLY_THRESHOLD, default=7): cv.int_range(min=3, max=11),
+        # Log every frame with pulse count and lengths (DEBUG level) for protocol analysis.
+        cv.Optional(CONF_TRACE, default=False): cv.boolean,
+        # Reject replies whose key (hi nibble XOR lo nibble) lacks bit 3.
+        cv.Optional(CONF_CHECK_PARITY, default=True): cv.boolean,
+        # Obsolete (pulses are now measured edge to edge); accepted and ignored.
+        cv.Optional(CONF_REPLY_OFFSET): cv.int_range(min=0, max=11),
+        cv.Optional(CONF_DEVICES, default=[]): cv.All(
+            cv.ensure_list(DEVICE_SCHEMA), _unique_addresses
+        ),
+    }
+).extend(cv.COMPONENT_SCHEMA)
+CONFIG_SCHEMA = cv.All(
+    CONFIG_SCHEMA,
+    cv.only_on(["esp32", "esp8266"]),
+    _no_gpio16_on_esp8266,
+)
+
+
+async def to_code(config):
+    var = cg.new_Pvariable(config[CONF_ID])
+    await cg.register_component(var, config)
+
+    # Keep the bit-timing ISR running while flash/cache is disabled (OTA, NVS
+    # writes); otherwise the bus could be held at 0 V for several ms.
+    # IDF >= 5.5 name and the older name (unknown one is just ignored).
+    if CORE.is_esp8266:
+        from esphome.components.esp8266.const import use_timer1
+
+        use_timer1(f"bluebus {config[CONF_ID]}")
+    if CORE.is_esp32:
+        from esphome.components import esp32
+
+        # gptimer driver is excluded from the build by default
+        esp32.include_builtin_idf_component("esp_driver_gptimer")
+        esp32.add_idf_sdkconfig_option("CONFIG_GPTIMER_ISR_CACHE_SAFE", True)
+        esp32.add_idf_sdkconfig_option("CONFIG_GPTIMER_ISR_IRAM_SAFE", True)
+
+    tx = await cg.gpio_pin_expression(config[CONF_TX_PIN])
+    cg.add(var.set_tx_pin(tx))
+    rx = await cg.gpio_pin_expression(config[CONF_RX_PIN])
+    cg.add(var.set_rx_pin(rx))
+    cg.add(var.set_bit_third_us(config[CONF_BIT_THIRD].total_microseconds))
+    cg.add(var.set_reply_threshold(config[CONF_REPLY_THRESHOLD]))
+    cg.add(var.set_trace(config[CONF_TRACE]))
+    cg.add(var.set_check_parity(config[CONF_CHECK_PARITY]))
+    cg.add(var.set_rediscover_interval(config[CONF_REDISCOVER_INTERVAL].total_milliseconds))
+
+    for dconf in config[CONF_DEVICES]:
+        dev = cg.new_Pvariable(dconf[CONF_ID])
+        cg.add(dev.set_address(dconf[CONF_ADDRESS]))
+        cg.add(dev.set_clear_code(dconf[CONF_CLEAR_CODE]))
+        cg.add(dev.set_clear_frames(dconf[CONF_CLEAR_FRAMES]))
+        if CONF_SIGNAL in dconf:
+            s = await sensor.new_sensor(dconf[CONF_SIGNAL])
+            cg.add(dev.set_signal_sensor(s))
+        cg.add(dev.set_max_missed(dconf[CONF_MAX_MISSED]))
+        if CONF_OBSTACLE in dconf:
+            s = await binary_sensor.new_binary_sensor(dconf[CONF_OBSTACLE])
+            cg.add(dev.set_obstacle_sensor(s))
+        if CONF_ONLINE in dconf:
+            s = await binary_sensor.new_binary_sensor(dconf[CONF_ONLINE])
+            cg.add(dev.set_online_sensor(s))
+        if CONF_STATUS in dconf:
+            s = await sensor.new_sensor(dconf[CONF_STATUS])
+            cg.add(dev.set_status_sensor(s))
+        cg.add(var.register_device(dev))

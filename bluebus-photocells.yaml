@@ -1,0 +1,64 @@
+esphome:
+  name: gate-bluebus
+  friendly_name: Gate BlueBus
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [bluebus]
+
+logger:
+  level: DEBUG
+
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+bluebus:
+  id: bb
+  # HIGH = bus powered (opto LED on -> P-MOSFET on)
+  tx_pin: GPIO25
+  # Opto transistor pulls LOW while a device draws reply current
+  rx_pin:
+    number: GPIO26
+    mode:
+      input: true
+      pullup: true   # add an external 4.7k to 3.3V as well, internal is weak
+  devices:
+    - address: 1                  # jumpers on the TX/RX pair
+      clear_code: 3              # key status while RX is synced to its TX
+      clear_frames: 6            # frames of steadily advancing counter needed for 'clear'
+      max_missed: 3               # ~3 poll cycles without answer -> offline -> obstacle
+      obstacle:
+        name: "Photocell 1 obstacle"
+        id: photo1_obstacle
+      online:
+        name: "Photocell 1 online"
+      status:
+        name: "Photocell 1 raw status"
+
+button:
+  - platform: template
+    name: "BlueBus re-scan"
+    entity_category: config
+    on_press:
+      - lambda: id(bb).start_discovery();
+
+# Example hook into the gate logic: stop/reverse when the beam is broken while closing.
+# binary_sensor:
+#   - id: !extend photo1_obstacle
+#     on_press:
+#       - if:
+#           condition:
+#             lambda: 'return id(gate_closing);'
+#           then:
+#             - script.execute: gate_stop_and_reopen
