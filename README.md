@@ -2,7 +2,7 @@
 
 ESP32 acts as the BlueBus master: it powers the 2‑wire bus, sends a query to
 each photocell every ~32 ms and reads the answer from the current the device
-draws. Protocol per serge-45's hackster.io analysis; this is an independent
+draws. Protocol per [serge-45's hackster.io](https://www.hackster.io/serge-45/connecting-bluebus-technology-photocells-to-arduino-af8a79)  analysis; this is an independent
 ESP32 re-implementation driven by a hardware timer (gptimer ISR).
 
 ## Files
