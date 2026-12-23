@@ -92,10 +92,10 @@ void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
     this->set_state_(true, !(synced && beam));
     return;
   }
-  // a gap breaks the counter history
+  // A missed frame only breaks the counter chain (no step across the gap); the
+  // window keeps its last steps, so one garbled frame doesn't flip the state.
+  // max_missed in a row -> offline -> obstacle.
   this->last_counter_ = -1;
-  this->delta_count_ = 0;
-  this->delta_idx_ = 0;
   if (this->missed_ < 255)
     this->missed_++;
   if (this->missed_ >= this->max_missed_)
@@ -104,6 +104,9 @@ void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
 
 void BlueBusDevice::force_offline() {
   this->last_status_ = -1;
+  this->last_counter_ = -1;
+  this->delta_count_ = 0;
+  this->delta_idx_ = 0;
   this->set_state_(false, true);
 }
 
@@ -202,6 +205,7 @@ void IRAM_ATTR BlueBusComponent::end_frame_() {
   this->ring_[head].valid = this->valid_;
   for (uint8_t i = 0; i < 9; i++)
     this->ring_[head].width[i] = this->width_[i];
+  __atomic_thread_fence(__ATOMIC_RELEASE);  // frame data visible before the new head
   this->ring_head_ = next;
 }
 
@@ -376,7 +380,7 @@ void BlueBusComponent::process_frame_(const BlueBusFrame &f) {
 
   if (this->trace_) {
     // reply pulse length in ticks (140 us) per slot 9..17; "." = no pulse
-    char buf[9 * 3 + 1];
+    char buf[9 * 4 + 1];  // " 255" max per slot
     size_t pos = 0;
     for (uint8_t i = 0; i < 9; i++) {
       if (f.width[i] == 0) {
@@ -405,6 +409,7 @@ void BlueBusComponent::loop() {
   bool got_frame = false;
   while (this->ring_tail_ != this->ring_head_) {
     const uint8_t tail = this->ring_tail_;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     BlueBusFrame f = this->ring_[tail];
     this->ring_tail_ = (tail + 1) & (RING_SIZE - 1);
     this->process_frame_(f);

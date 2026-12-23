@@ -40,6 +40,8 @@ namespace bluebus {
  * Beam: clear -> the counter advances by 3..9 every frame; blocked -> it stalls
  * or creeps (steps 0, +1, -1). Beam clear = status == clear_code and the last
  * clear_frames steps were all in 2..14.
+ * A single invalid frame keeps the step history; max_missed invalid frames in a
+ * row mark the device offline (obstacle ON) and clear the history.
  */
 
 struct BlueBusFrame {
