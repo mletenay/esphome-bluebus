@@ -65,7 +65,10 @@ void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
     }
     this->last_status_ = status;
 
-    // Beam: the counter (high nibble) must keep advancing by 2..14 every frame.
+    // Beam: the counter (high nibble) must keep running forwards. Clear: average
+    // step >= min_signal/10 and at most one stall (step 0 or backwards) in the window.
+    // PH1: +3..+9 clear, stalls when blocked. PH100: +1..+5 clear (the +1 steps
+    // are normal), runs backwards when blocked (and status drops to 0 as well).
     if (this->last_counter_ >= 0) {
       this->deltas_[this->delta_idx_] = (uint8_t) ((counter - this->last_counter_) & 0x0F);
       this->delta_idx_ = (this->delta_idx_ + 1) % this->clear_frames_;
@@ -74,15 +77,15 @@ void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
     }
     this->last_counter_ = counter;
     uint16_t sum = 0;
-    bool stalled = false;
+    uint8_t stalls = 0;
     for (uint8_t i = 0; i < this->delta_count_; i++) {
       const uint8_t d = this->deltas_[i];
       sum += d;
-      if (d <= 1 || d == 15)
-        stalled = true;
+      if (d == 0 || d >= 10)  // standing still or running backwards (-1..-6)
+        stalls++;
     }
     const bool window_full = this->delta_count_ == this->clear_frames_;
-    // signal = average counter step x 10 (diagnostic; ~50-60 clear, ~10 blocked)
+    // signal = average counter step x 10 (PH1 ~50-60 clear, PH100 ~35 clear)
     const int16_t signal = this->delta_count_ ? (int16_t) (sum * 10 / this->delta_count_) : 0;
     if (window_full && this->signal_ != nullptr && signal != this->last_signal_)
       this->signal_->publish_state(signal);
@@ -90,7 +93,7 @@ void BlueBusDevice::handle_frame(bool valid, uint8_t status, uint8_t counter) {
       this->last_signal_ = signal;
 
     const bool synced = status == this->clear_code_;
-    const bool beam = window_full && !stalled;
+    const bool beam = window_full && stalls <= 1 && signal >= this->min_signal_;
     this->set_state_(true, !(synced && beam));
     return;
   }

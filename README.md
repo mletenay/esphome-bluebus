@@ -48,7 +48,15 @@ or copy `components/` next to your YAML and use `source: {type: local, path: com
 
 Bit = 1.68 ms (3 × 560 µs). Master "1" = bus at 0 V for 2/3 of the bit. Master
 "0" = 0 V for 1/3 of the bit.
-Each pulse is measured edge to edge and assigned to a slot by its start, so device clock drift doesn't matter. A reply is valid when slots 9–16 each have one pulse, key bit 3 is set, and the stop pulse (if seen) is short. These rules were measured on Mhouse ECSBus photocells and differ from the Arduino BlueBus analysis, which put the reply one slot later. Reply byte: the high nibble is a rolling value. The low nibble = high nibble XOR a key. Key bit 3 is always set, and key bits 0–2 are the status: **0** = RX sees no TX, **3** = RX synced to its TX (beam clear or blocked). The beam itself shows in the high nibble, which works as a counter. With the beam clear it advances 3–9 every frame. When blocked, it keeps stalling or creeping (steps of 0, +1, −1). `obstacle` is OFF only when status = `clear_code` **and** the last `clear_frames` steps were all 2 or more. A stall turns it ON immediately. An offline photocell is also an obstacle.
+Each pulse is measured edge to edge and assigned to a slot by its start, so device clock drift doesn't matter. A reply is valid when slots 9–16 each have one pulse, key bit 3 is set, and the stop pulse (if seen) is short. These rules were measured on Mhouse ECSBus photocells and differ from the Arduino BlueBus analysis, which put the reply one slot later. Reply byte: the high nibble is a rolling counter. The low nibble = counter XOR a key. Key bit 3 is always set, and key bits 0–2 are the status. The models differ:
+
+| | PH1 | PH100 |
+|---|---|---|
+| status, beam clear / blocked | 3 / 3 (0 only without TX) | 3 / **0** |
+| counter steps, beam clear | +3 … +9 | +5 +4 +1 +4 … (avg ~3.4) |
+| counter, beam blocked | stalls / creeps (0, ±1) | runs backwards |
+
+`obstacle` is OFF only when status = `clear_code`, the last `clear_frames` counter steps contain at most one stall (0 or backwards) **and** their average × 10 ≥ `min_signal`. This covers both models. An offline photocell is also an obstacle.
 At start‑up (and whenever a configured cell is offline, every
 `rediscover_interval`) it runs recognition: addresses 1–15, twice each, ~1 s.
 After that it polls the found and configured addresses round‑robin.
@@ -56,7 +64,7 @@ After that it polls the found and configured addresses round‑robin.
 ## Hardware (two optocouplers, bus side isolated from the ESP32)
 
 Bus side is a separate **12 V** supply (GND12). ESP32 side is 3.3 V (GND).
-Tested on Mhouse PH100 (ECSBus) photocells.
+Tested on Mhouse PH1 (bench) and PH100 (installed) ECSBus photocells.
 
 ```
  +12V ──┬──────────────┬───────────────┬────────────┐
@@ -129,6 +137,7 @@ Arduino analysis used).
 | `trace`              | false   | log every frame: key, pulse count `n`, ok/BAD/none and the reply pulse lengths in ticks (`.` = none) |
 | `rediscover_interval`| 10s     | how often to re-run recognition while a configured cell is offline |
 | `max_missed`         | 3       | per device, unanswered polls before offline |
+| `min_signal`         | 25      | per device, minimum average counter step × 10 for "clear" |
 | `power_cycle_after`  | 3       | failed re-recognitions of an offline cell before the bus is switched off for 1 s to reboot the photocells; at most once per offline episode; `0` = never |
 
 ### Sensors
@@ -137,8 +146,8 @@ Arduino analysis used).
 |---|---|---|
 | `obstacle` | per device | ON when the beam is interrupted or the cell is offline (safety) |
 | `online` | per device | the cell answers polls |
-| `status` | per device | key status bits: 3 = RX synced to its TX, 0 = RX sees no TX |
-| `signal` | per device | average counter step × 10 (~50–60 clear, ~10 blocked) |
+| `status` | per device | key status bits. PH100: 3 = beam clear, 0 = blocked or no TX. PH1: 3 = RX synced to its TX (also when blocked), 0 = no TX |
+| `signal` | per device | average counter step × 10 when clear: PH1 ~50–60, PH100 ~35 |
 | `link_quality` | per device | % of polls answered with a valid reply, every 60 s. Falling values mean a degrading cable, terminals or interference |
 | `bus_fault` | component | self-test failed: RX shows current while the bus is off (OK2 stuck / RX wiring) or in the idle slot (bus overloaded or shorted). The log says which |
 

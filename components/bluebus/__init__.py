@@ -42,6 +42,7 @@ CONF_TRACE = "trace"
 CONF_BUS_FAULT = "bus_fault"
 CONF_POWER_CYCLE_AFTER = "power_cycle_after"
 CONF_LINK_QUALITY = "link_quality"
+CONF_MIN_SIGNAL = "min_signal"
 
 bluebus_ns = cg.esphome_ns.namespace("bluebus")
 BlueBusComponent = bluebus_ns.class_("BlueBusComponent", cg.Component)
@@ -61,6 +62,8 @@ DEVICE_SCHEMA = cv.Schema(
         # Beam clear needs this many consecutive frames in which the counter
         # (high nibble) advanced by 2..14. A stall (0, +1, -1) = obstacle at once.
         cv.Optional(CONF_CLEAR_FRAMES, default=6): cv.int_range(min=2, max=16),
+        # Minimum average counter step x 10 for "clear" (PH1 ~50-60, PH100 ~35 when clear).
+        cv.Optional(CONF_MIN_SIGNAL, default=25): cv.int_range(min=0, max=150),
         cv.Optional(CONF_SIGNAL): sensor.sensor_schema(
             accuracy_decimals=0,
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
@@ -186,6 +189,7 @@ async def to_code(config):
         cg.add(dev.set_address(dconf[CONF_ADDRESS]))
         cg.add(dev.set_clear_code(dconf[CONF_CLEAR_CODE]))
         cg.add(dev.set_clear_frames(dconf[CONF_CLEAR_FRAMES]))
+        cg.add(dev.set_min_signal(dconf[CONF_MIN_SIGNAL]))
         if CONF_SIGNAL in dconf:
             s = await sensor.new_sensor(dconf[CONF_SIGNAL])
             cg.add(dev.set_signal_sensor(s))

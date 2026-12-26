@@ -34,12 +34,15 @@ namespace bluebus {
  * A reply is valid when slots 9..16 each hold exactly one pulse, the stop pulse
  * (if seen) is short, and key bit 3 is set.
  *
- * Reply byte (measured on Mhouse ECSBus PH100):
+ * Reply byte (measured on Mhouse PH1 and PH100):
  *   high nibble = rolling counter, low nibble = counter XOR key
- *   key bit 3 always set; key bits 0..2 = status (0 = RX sees no TX, 3 = RX synced)
- * Beam: clear -> the counter advances by 3..9 every frame; blocked -> it stalls
- * or creeps (steps 0, +1, -1). Beam clear = status == clear_code and the last
- * clear_frames steps were all in 2..14.
+ *   key bit 3 always set; key bits 0..2 = status
+ *     PH100: 3 = beam clear, 0 = beam blocked or no TX
+ *     PH1:   3 = RX synced to its TX (stays 3 when blocked), 0 = no TX
+ * Counter: clear -> runs forwards (PH1 +3..+9, PH100 +1..+5 per frame);
+ * blocked -> PH1 stalls / creeps (0, +-1), PH100 runs backwards.
+ * Beam clear = status == clear_code, clear_frames steps collected, at most one
+ * stall (step 0, or backwards: -1..-6) among them and average step >= min_signal / 10.
  * A single invalid frame keeps the step history; max_missed invalid frames in a
  * row mark the device offline (obstacle ON) and clear the history.
  *
@@ -68,6 +71,7 @@ class BlueBusDevice {
   void set_clear_code(uint8_t c) { this->clear_code_ = c; }
   void set_clear_frames(uint8_t n) { this->clear_frames_ = n < 2 ? 2 : (n > MAX_WINDOW ? MAX_WINDOW : n); }
   void set_signal_sensor(sensor::Sensor *s) { this->signal_ = s; }
+  void set_min_signal(uint8_t s) { this->min_signal_ = s; }
   void set_quality_sensor(sensor::Sensor *s) { this->quality_ = s; }
   void set_max_missed(uint8_t n) { this->max_missed_ = n; }
   void set_obstacle_sensor(binary_sensor::BinarySensor *s) { this->obstacle_ = s; }
@@ -93,6 +97,7 @@ class BlueBusDevice {
   uint8_t delta_count_{0};
   int16_t last_counter_{-1};
   int16_t last_signal_{-1};
+  uint8_t min_signal_{25};  // minimum average counter step x 10 for "clear"
   uint8_t max_missed_{3};
   uint8_t missed_{0};
   int16_t last_status_{-1};
